@@ -104,24 +104,49 @@ class PushplusSender:
                     timeout_seconds=timeout_seconds,
                 )
 
-            return self._send_pushplus_message(
+            ok, maybe_oversize = self._send_pushplus_message_with_status(
                 api_url,
                 sanitized_content,
                 title,
                 timeout_seconds=timeout_seconds,
             )
+            if ok:
+                return True
+            if maybe_oversize and content_bytes > 20000:
+                logger.warning(
+                    "PushPlus single message (%s bytes) rejected as oversize, falling back to 20000-byte chunks",
+                    content_bytes,
+                )
+                return self._send_pushplus_chunked(
+                    api_url,
+                    sanitized_content,
+                    title,
+                    20000,
+                    timeout_seconds=timeout_seconds,
+                )
+            return False
         except Exception as e:
             logger.error(f"Failed to send PushPlus message: {e}")
             return False
 
-    def _send_pushplus_message(
+    @staticmethod
+    def _is_oversize_error(status_code: int, error_msg: str) -> bool:
+        if status_code == 413:
+            return True
+        msg_lower = (error_msg or "").lower()
+        return any(
+            kw in msg_lower
+            for kw in ("长度", "超长", "过大", "太大", "限制", "too long", "too large", "size", "exceed", "limit")
+        )
+
+    def _send_pushplus_message_with_status(
         self,
         api_url: str,
         content: str,
         title: str,
         *,
         timeout_seconds: Optional[float] = None,
-    ) -> bool:
+    ) -> tuple[bool, bool]:
         payload = {
             "token": self._pushplus_token,
             "title": title,
@@ -139,17 +164,33 @@ class PushplusSender:
                 result = response.json()
                 if isinstance(result, dict) and result.get('code') == 200:
                     logger.info("PushPlus message sent successfully")
-                    return True
+                    return True, False
 
                 error_msg = result.get('msg', 'unknown error') if isinstance(result, dict) else 'invalid JSON response'
                 logger.error(f"PushPlus returned error: {error_msg}")
-                return False
+                return False, self._is_oversize_error(response.status_code, str(error_msg))
 
             logger.error(f"PushPlus request failed: HTTP {response.status_code}")
-            return False
+            return False, self._is_oversize_error(response.status_code, getattr(response, "text", ""))
         except Exception as e:
             logger.error("Failed to send PushPlus message: %s", e)
-            return False
+            return False, False
+
+    def _send_pushplus_message(
+        self,
+        api_url: str,
+        content: str,
+        title: str,
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> bool:
+        ok, _ = self._send_pushplus_message_with_status(
+            api_url,
+            content,
+            title,
+            timeout_seconds=timeout_seconds,
+        )
+        return ok
 
     def _send_pushplus_chunked(
         self,

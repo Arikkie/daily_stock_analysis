@@ -257,16 +257,7 @@ class CustomWebhookSender:
                         logger.error(f"Custom Webhook {i+1} (DingTalk) send failed")
                     continue
 
-                # Bark (iOS APNs 单条上限 4096 字节)：无自定义模板时超长自动按自然行无损分片发送
-                if self._is_bark_webhook(url) and not (self._custom_webhook_body_template or "").strip():
-                    if self._send_bark_chunked(url, content, max_bytes=BARK_BODY_MAX_BYTES):
-                        logger.info(f"Custom Webhook {i+1} (Bark) sent successfully")
-                        success_count += 1
-                    else:
-                        logger.error(f"Custom Webhook {i+1} (Bark) send failed")
-                    continue
-
-                # 其他 Webhook：单次发送
+                # 其他 Webhook（含 Bark）：单次发送（Bark 超长自动按 APNs 预算截断，仅发 1 条提醒）
                 payload = self._build_custom_webhook_payload(url, content)
                 if self._post_custom_webhook(url, payload, timeout=30):
                     logger.info(f"Custom Webhook {i+1} sent successfully")
@@ -837,81 +828,6 @@ class CustomWebhookSender:
             else:
                 high = mid - 1
         return content[:low].rstrip() + BARK_TRUNCATION_SUFFIX
-
-    @classmethod
-    def _split_bark_chunks(cls, content: str, max_bytes: int = BARK_BODY_MAX_BYTES) -> List[str]:
-        """Split Bark body losslessly along paragraph/line boundaries within the APNs byte budget."""
-        if not content:
-            return []
-        if cls._bark_encoded_bytes(content) <= max_bytes:
-            return [content]
-
-        chunks: List[str] = []
-        remaining = content
-        while remaining:
-            if cls._bark_encoded_bytes(remaining) <= max_bytes:
-                chunks.append(remaining)
-                break
-            if cls._bark_encoded_bytes(remaining[:1]) > max_bytes:
-                return []
-            low, high = 1, len(remaining)
-            while low < high:
-                mid = (low + high + 1) // 2
-                if cls._bark_encoded_bytes(remaining[:mid]) <= max_bytes:
-                    low = mid
-                else:
-                    high = mid - 1
-            split_at = low
-            if split_at < len(remaining):
-                # 优先在段落空行处切分，其次在换行符处切分，避免把一句话/股票卡片硬劈开
-                para_pos = remaining.rfind("\n\n", max(0, split_at // 3), split_at)
-                if para_pos >= 0:
-                    split_at = para_pos + 2
-                else:
-                    newline_pos = remaining.rfind("\n", max(0, split_at // 2), split_at)
-                    if newline_pos >= 0:
-                        split_at = newline_pos + 1
-            chunk_text = remaining[:split_at].strip()
-            if chunk_text:
-                chunks.append(chunk_text)
-            remaining = remaining[split_at:].lstrip("\n")
-        return chunks
-
-    def _send_bark_chunked(self, url: str, content: str, max_bytes: int = BARK_BODY_MAX_BYTES) -> bool:
-        """Send Bark notification in multiple APNs-safe chunks under the same group so nothing is truncated."""
-        import time as _time
-
-        sanitized = strip_hidden_markdown_metadata(content).strip()
-        if not sanitized:
-            logger.warning("Custom Webhook Bark message content is empty, skipping")
-            return False
-
-        chunks = self._split_bark_chunks(sanitized, max_bytes=max_bytes)
-        if not chunks:
-            logger.error("Custom Webhook Bark content cannot fit within max_bytes=%d", max_bytes)
-            return False
-
-        total = len(chunks)
-        ok = 0
-        for idx, chunk in enumerate(chunks):
-            title = f"股票分析报告 ({idx + 1}/{total})" if total > 1 else "股票分析报告"
-            payload = {
-                "title": title,
-                "body": self._truncate_bark_body(chunk, max_bytes=max_bytes),
-                "group": "stock",
-            }
-            try:
-                if self._post_custom_webhook(url, payload, timeout=30):
-                    ok += 1
-                else:
-                    logger.error("Bark chunked send failed: chunk %d/%d", idx + 1, total)
-            except Exception as exc:
-                logger.error("Bark chunked send exception: chunk %d/%d: %s", idx + 1, total, exc)
-
-            if idx < total - 1:
-                _time.sleep(0.5)
-
-        return ok == total
 
     @staticmethod
     def _is_discord_webhook(url: str) -> bool:

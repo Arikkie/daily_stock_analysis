@@ -1637,6 +1637,7 @@ class TestCustomWebhookSender(unittest.TestCase):
 
         self.assertTrue(sender.send_to_custom("贵州茅台建议持有，" * 1000))
 
+        self.assertEqual(mock_post.call_count, 1)
         sent = json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))
         self.assertEqual(set(sent), {"title", "body", "group"})
         self.assertLess(self._apns_payload_bytes(sent), 4096)
@@ -2349,6 +2350,35 @@ class TestPushplusSender(unittest.TestCase):
                 sender = PushplusSender(cfg)
                 self.assertGreaterEqual(sender._pushplus_max_bytes, 2500)
                 self.assertTrue(sender.send_to_pushplus("hello"))
+
+    @mock.patch("src.notification_sender.pushplus_sender.requests.post")
+    def test_send_single_long_message_when_pushplus_max_bytes_raised(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 200})
+        cfg = _config(pushplus_token="TOKEN")
+        cfg.pushplus_max_bytes = 100000
+        sender = PushplusSender(cfg)
+
+        result = sender.send_to_pushplus("股" * 15000)
+
+        self.assertTrue(result)
+        self.assertEqual(mock_post.call_count, 1)
+
+    @mock.patch("src.notification_sender.pushplus_sender.time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.pushplus_sender.requests.post")
+    def test_send_falls_back_to_chunked_when_server_rejects_oversize(self, mock_post, _mock_sleep):
+        cfg = _config(pushplus_token="TOKEN")
+        cfg.pushplus_max_bytes = 100000
+        sender = PushplusSender(cfg)
+
+        mock_post.side_effect = [
+            _response(200, {"code": 900, "msg": "内容长度超出限制"}),
+            _response(200, {"code": 200}),
+            _response(200, {"code": 200}),
+        ]
+        result = sender.send_to_pushplus("A" * 25000)
+
+        self.assertTrue(result)
+        self.assertEqual(mock_post.call_count, 3)
 
 
 class TestServerchan3Sender(unittest.TestCase):
