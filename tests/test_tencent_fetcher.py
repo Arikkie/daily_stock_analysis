@@ -205,7 +205,7 @@ def test_tencent_fetcher_parses_qfq_daily_response() -> None:
     with patch("data_provider.tencent_fetcher.requests.get", fake_get):
         df = fetcher.get_daily_data("000001", start_date="2026-05-01", end_date="2026-05-10")
 
-    assert captured["url"] == "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+    assert captured["url"] == "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
     assert captured["params"]["param"].startswith("sz000001,day,2026-05-01,2026-05-10,")
     assert captured["params"]["param"].endswith(",qfq")
     assert list(df.columns) == [
@@ -257,7 +257,7 @@ def test_tencent_fetcher_requests_explicit_historical_date_window() -> None:
     with patch("data_provider.tencent_fetcher.requests.get", fake_get):
         df = fetcher.get_daily_data("000001", start_date="2020-05-01", end_date="2020-05-31")
 
-    assert captured["url"] == "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+    assert captured["url"] == "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
     assert ",day,2020-05-01,2020-05-31," in captured["params"]["param"]
     assert captured["params"]["param"].endswith(",qfq")
     assert len(df) == 1
@@ -499,3 +499,120 @@ def test_tencent_fetcher_does_not_multiply_star_market_volume() -> None:
     # volume * close / amount should be ~1 when units are consistent.
     ratio = float(df.iloc[1]["volume"]) * float(df.iloc[1]["close"]) / float(df.iloc[1]["amount"])
     assert 0.99 < ratio < 1.01
+
+
+def test_tencent_fetcher_falls_back_to_secondary_endpoint_and_sina_kline() -> None:
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        if "proxy.finance.qq.com" in url:
+            raise RuntimeError("HTTP 501 WAF")
+        if "web.ifzq.gtimg.cn" in url:
+            raise RuntimeError("HTTP 501 WAF")
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.text = (
+            'x([{"day":"2026-05-06","open":"10.0","high":"10.8","low":"9.9","close":"10.5","volume":"1234500"}]);'
+        )
+        return resp
+
+    with patch("data_provider.tencent_fetcher.requests.get", fake_get):
+        df = TencentFetcher().get_daily_data("000001", start_date="2026-05-01", end_date="2026-05-10")
+
+    assert len(calls) == 3
+    assert "proxy.finance.qq.com" in calls[0]
+    assert "web.ifzq.gtimg.cn" in calls[1]
+    assert "quotes.sina.cn" in calls[2]
+    assert len(df) == 1
+    assert float(df.iloc[0]["close"]) == 10.5
+    assert float(df.iloc[0]["volume"]) == 1234500.0
+
+
+def test_tencent_fetcher_get_main_indices_parses_cn_indices_with_amount() -> None:
+    def _line(code: str, name: str, cur: str, prev: str, pct: str, amt_wan: str) -> str:
+        fields = ["0"] * 40
+        fields[1] = name
+        fields[2] = code[2:]
+        fields[3] = cur
+        fields[4] = prev
+        fields[5] = prev
+        fields[6] = "100000"
+        fields[31] = "10.0"
+        fields[32] = pct
+        fields[33] = cur
+        fields[34] = prev
+        fields[37] = amt_wan
+        return f'v_{code}="{"~".join(fields)}";'
+
+    body = "\n".join(
+        [
+            _line("sh000001", "上证指数", "3639.59", "3600.62", "1.08", "74314196"),
+            _line("sz399001", "深证成指", "10768.18", "10599.24", "1.59", "81459876"),
+            _line("sz399006", "创业板指", "2335.84", "2301.07", "1.51", "36131923"),
+            _line("sh000688", "科创50", "1366.16", "1328.37", "2.84", "10178675"),
+            _line("sh000016", "上证50", "2820.38", "2822.08", "-0.06", "12047598"),
+            _line("sh000300", "沪深300", "4013.84", "3994.11", "0.49", "39734868"),
+        ]
+    )
+    resp = Response()
+    resp.status_code = 200
+    resp._content = body.encode("gbk")
+
+    with patch("data_provider.tencent_fetcher.requests.get", return_value=resp):
+        indices = TencentFetcher().get_main_indices(region="cn")
+        us_indices = TencentFetcher().get_main_indices(region="us")
+
+    assert us_indices is None
+    assert indices is not None and len(indices) == 6
+    assert indices[0]["code"] == "sh000001"
+    assert indices[0]["amount"] == 743141960000.0
+    assert indices[3]["name"] == "科创50"
+    assert indices[3]["change_pct"] == 2.84
+
+
+def test_tencent_fetcher_get_market_stats_aggregates_breadth_and_turnover() -> None:
+    TencentFetcher._market_stats_cache = None
+    rank_list = []
+    for i in range(600):
+        rank_list.append({"code": f"sh600{i:03d}", "name": f"沪股{i}", "zxj": "10.0", "zdf": "1.5", "turnover": "10000"})
+    for i in range(400):
+        rank_list.append({"code": f"sz000{i:03d}", "name": f"深股{i}", "zxj": "10.0", "zdf": "-1.2", "turnover": "10000"})
+    rank_list.append({"code": "sh603001", "name": "涨停股", "zxj": "11.0", "zdf": "10.01", "turnover": "20000"})
+    rank_list.append({"code": "sz002001", "name": "跌停股", "zxj": "9.0", "zdf": "-10.00", "turnover": "20000"})
+
+    resp = MagicMock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = {"data": {"total": len(rank_list), "rank_list": rank_list}}
+
+    with patch("data_provider.tencent_fetcher.requests.get", return_value=resp):
+        stats = TencentFetcher().get_market_stats(allow_cache=False)
+
+    assert stats is not None
+    assert stats["up_count"] == 601
+    assert stats["down_count"] == 401
+    assert stats["limit_up_count"] == 1
+    assert stats["limit_down_count"] == 1
+    assert stats["total_amount"] == 1004.0
+
+
+def test_tencent_fetcher_get_sector_and_concept_rankings() -> None:
+    sample_boards = [
+        {"name": "半导体", "avg_changeratio": "0.045"},
+        {"name": "算力", "avg_changeratio": "0.032"},
+        {"name": "电力", "avg_changeratio": "0.005"},
+        {"name": "银行", "avg_changeratio": "-0.008"},
+        {"name": "白酒", "avg_changeratio": "-0.021"},
+    ]
+    resp = MagicMock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = sample_boards
+
+    with patch("data_provider.tencent_fetcher.requests.get", return_value=resp):
+        top_s, bot_s = TencentFetcher().get_sector_rankings(2)
+        top_c, bot_c = TencentFetcher().get_concept_rankings(2)
+
+    assert [x["name"] for x in top_s] == ["半导体", "算力"]
+    assert [x["name"] for x in bot_s] == ["白酒", "银行"]
+    assert top_s[0]["change_pct"] == 4.5
+    assert [x["name"] for x in top_c] == ["半导体", "算力"]
